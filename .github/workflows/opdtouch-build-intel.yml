@@ -1,0 +1,48 @@
+name: Build TB710FU touch suite (OPDTouchControl, macos-26-intel cross-build)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - name: Checkout device repo (dev)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Show environment
+        run: |
+          uname -a
+          xcodebuild -version
+          xcrun --show-sdk-version
+          swift --version
+
+      - name: Build OPDTouchControl + OPDUnlock (arm64 cross-build)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out"
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$OUT/OPDTouchControl"
+          bash tools/tb710fu-touch-suite/OPDUnlock/build_and_install.sh "$OUT/OPDUnlock"
+          file "$OUT/OPDTouchControl/OPDTouchControl.app/Contents/MacOS/OPDTouchControl"
+          mkdir -p "$RUNNER_TEMP/stage/OPDTouchControl"
+          cp -a "$OUT/OPDTouchControl/OPDTouchControl.app" "$RUNNER_TEMP/stage/OPDTouchControl/"
+          cp -a tools/tb710fu-touch-suite/OPDTouchControl/install.sh "$RUNNER_TEMP/stage/OPDTouchControl/"
+          cp -a tools/tb710fu-touch-suite/OPDTouchControl/org.unixnu.opd-touch-ui.plist "$RUNNER_TEMP/stage/OPDTouchControl/"
+          cp -a tools/tb710fu-touch-suite/LICENSE.OPPO "$RUNNER_TEMP/stage/OPDTouchControl/"
+          codesign --verify --deep --strict "$RUNNER_TEMP/stage/OPDTouchControl/OPDTouchControl.app"
+          (cd "$RUNNER_TEMP/stage" && ditto -c -k --keepParent OPDTouchControl OPDTouchControl.zip)
+          ls -la "$RUNNER_TEMP/stage"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: opdtouchcontrol-intel-${{ github.run_id }}
+          path: ${{ runner.temp }}/stage/OPDTouchControl.zip
+          if-no-files-found: error
+          retention-days: 7
