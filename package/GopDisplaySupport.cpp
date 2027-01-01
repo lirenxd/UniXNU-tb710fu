@@ -2485,8 +2485,6 @@ static IOLock *tb710fuPanelLock()
     return lock;
 }
 
-static volatile uint32_t gSleepPanelOff = 0u;
-
 static unsigned dsiSendShortDcsRetry(uint8_t cmd)
 {
     unsigned rc = 0;
@@ -2509,35 +2507,55 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
         IOLockUnlock(lock);
         return;
     }
-    if (__atomic_exchange_n(&gSleepPanelOff, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        gPanelPower.sleeping = gPanelPower.pendingOn = true;
-        tb710fu_vblank_switch_quiet(true);
-        const unsigned rc = dsiSendShortDcsRetry(0x28u);
-        const bool stopped = sleepToggleScanout(true);
+    if (!gPanelPower.sleeping) {
+        const unsigned rc = gPanelPower.suspend(dsiSendShortDcsRetry, tb710fu_vblank_switch_quiet);
+        // A second sleep can follow a failed start. Keep the saved timing
+        // state for the next wake instead of sampling the stopped engines.
+        const bool stopped = __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) ||
+                             sleepToggleScanout(true);
         snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport),
                  "sus dcs28=%u sc=%u (%s)", rc, stopped ? 1u : 0u, gSleepScanoutReport);
     }
     IOLockUnlock(lock);
 }
 
-extern "C" void tb710fu_gop_sleep_resume(void)
+static bool resumePanelLocked()
+{
+    if (!gPanelPower.pendingOn) return true;
+    bool started = false;
+    const unsigned rc = gPanelPower.resume(dsiSendShortDcsRetry, tb710fu_vblank_switch_quiet, [&] {
+        started = !__atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) ||
+                  sleepToggleScanout(false);
+        return started;
+    });
+    char prev[96];
+    snprintf(prev, sizeof(prev), "%s", gSleepScanoutReport);
+    snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+             "res dcs29=%u sc=%u (%s)", rc, started ? 1u : 0u, prev);
+    return gPanelPower.canSwitch();
+}
+
+extern "C" bool tb710fu_gop_sleep_resume(void)
 {
     IOLock *lock = tb710fuPanelLock();
-    if (!lock) return;
+    if (!lock) return true; // No suspend could have run without the same lock.
     IOLockLock(lock);
-    if (__atomic_exchange_n(&gSleepPanelOff, 0u, __ATOMIC_ACQ_REL) != 0u) {
-        if (!gPanelPower.sleeping) tb710fu_vblank_switch_quiet(true);
-        const bool started = sleepToggleScanout(false);
-        const unsigned rc = dsiSendShortDcsRetry(0x29u);
-        gPanelPower.pendingOn = gPanelPower.sleeping = (rc != 1u);
-        tb710fu_vblank_switch_quiet(false);
-        char prev[96];
-        snprintf(prev, sizeof(prev), "%s", gSleepScanoutReport);
-        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-                 "res dcs29=%u sc=%u (%s)", rc, started ? 1u : 0u, prev);
-        if (rc != 1u) __atomic_store_n(&gSleepPanelOff, 1u, __ATOMIC_RELAXED);
-    }
+    const bool ready = resumePanelLocked();
     IOLockUnlock(lock);
+    return ready;
+}
+
+// A fresh press may retry an incomplete wake, never an ongoing suspend.
+// Consume that press even on failure so its release cannot schedule sleep.
+extern "C" bool tb710fu_gop_retry_on_power(bool *ready)
+{
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock || !ready) return false;
+    IOLockLock(lock);
+    const bool retry = gPanelPower.needsWakeRetry();
+    if (retry) *ready = resumePanelLocked();
+    IOLockUnlock(lock);
+    return retry;
 }
 
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
